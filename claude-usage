@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""claude-usage — where your Claude Code tokens actually went.
+
+Reads the JSONL transcripts Claude Code already writes to ~/.claude/projects
+and reports what they cost you: context re-sent per day, share per model,
+the worst offending sessions, and any rate-limit rejections the transcripts
+recorded.
+
+Standard library only. Nothing leaves your machine.
+
+    claude-usage                 # last 7 days
+    claude-usage 30              # last 30 days
+    claude-usage --json          # machine-readable
+    claude-usage --limits        # only the observed rate-limit events
+    claude-usage --sessions 20   # show 20 worst sessions instead of 8
+
+Why context, not output? Every API call re-sends the entire conversation.
+A 400k-token session answering "yes" bills ~400k input tokens, not 1. The
+headline number here is therefore *context re-sent*, because that is the
+number that actually moves your quota.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime as dt
+import glob
+import json
+import os
+import statistics
+import sys
+
+# Relative price weights, normalised so Sonnet-class == 1.0. Used only to put
+# mixed-model usage on one axis; they are a proxy for how a subscription
+# weights models, not a billing figure.
+MODEL_WEIGHTS = (
+    ("opus", 5.0),
+    ("sonnet", 1.0),
+    ("haiku", 0.25),
+    ("fable", 1.0),
+)
+DEFAULT_WEIGHT = 1.0
+
+PROJECTS = os.environ.get(
+    "CLAUDE_PROJECTS_DIR", os.path.expanduser("~/.claude/projects")
+)
+
+
+def weight_for(model: str | None) -> float:
+    name = (model or "").lower()
+    for key, w in MODEL_WEIGHTS:
+        if key in name:
+            return w
+    return DEFAULT_WEIGHT
+
+
+def parse_ts(value):
+    """Claude Code writes ISO-8601 with a trailing Z. -> epoch seconds or None."""
+    if not value:
+        return None
+    try:
+        return dt.datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")
+        ).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+class Stats:
+    """Everything one pass over the transcripts collects."""
+
+    def __init__(self) -> None:
+        self.days = collections.defaultdict(collections.Counter)
+        self.models = collections.defaultdict(collections.Counter)
+        self.sessions: dict[str, collections.Counter] = {}
+        self.contexts: list[int] = []
+        self.rejections: list[tuple[float, str]] = []
+        self.files = 0
+
+
+def transcript_paths(root: str):
+    yield from glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True)
+
+
+def scan(root: str, cutoff: float) -> Stats:
+    st = Stats()
+    for path in transcript_paths(root):
+        try:
+            if os.path.getmtime(path) < cutoff:
+                continue
+        except OSError:
+            continue
+        st.files += 1
+        # Claude Code nests subagent transcripts under a `subagents` directory.
+        is_subagent = "subagents" in path.split(os.sep)
+        sid = os.path.basename(path)[:8]
+        sess = st.sessions.setdefault(sid, collections.Counter())
+        sess["subagent"] = int(is_subagent)
+        _scan_file(path, st, sess, is_subagent, cutoff)
+    return st
+
+
+def _scan_file(path, st, sess, is_subagent, cutoff) -> None:
+    try:
+        fh = open(path, "r", errors="replace")
+    except OSError:
+        return
+    with fh:
+        for line in fh:
+            # Cheap prefilter: most lines are neither usage nor a quota event.
+            interesting = (
+                '"usage"' in line
+                or '"quotaLimits"' in line
+                or '"tool_use"' in line
+            )
+            if not interesting:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+
+            quota = rec.get("quotaLimits")
+            if isinstance(quota, dict) and quota.get("status") == "rejected":
+                ts = parse_ts(rec.get("timestamp"))
+                if ts and ts >= cutoff:
+                    st.rejections.append(
+                        (ts, quota.get("rateLimitType") or "unknown")
+                    )
+
+            msg = rec.get("message") or {}
+            body = msg.get("content")
+            if isinstance(body, list):
+                for block in body:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") != "tool_use":
+                        continue
+                    if block.get("name") != "Bash":
+                        continue
+                    cmd = str((block.get("input") or {}).get("command", ""))
+                    # `sleep` in a foreground Bash call means the session is
+                    # burning a full-context turn to do nothing. Worth flagging.
+                    if "sleep" in cmd:
+                        sess["sleep_polls"] += 1
+
+            usage = msg.get("usage")
+            if not usage or rec.get("type") != "assistant":
+                continue
+
+            ts = parse_ts(rec.get("timestamp"))
+            if ts is not None and ts < cutoff:
+                continue
+
+            context = (
+                usage.get("input_tokens", 0)
+                + usage.get("cache_read_input_tokens", 0)
+                + usage.get("cache_creation_input_tokens", 0)
+            )
+            out = usage.get("output_tokens", 0)
+            model = msg.get("model")
+            units = context * weight_for(model)
+
+            day = (rec.get("timestamp") or "")[:10] or "unknown"
+            bucket = st.days[day]
+            bucket["calls"] += 1
+            bucket["context"] += context
+            bucket["output"] += out
+            bucket["units"] += units
+            bucket["subagent"] += is_subagent
+
+            mb = st.models[model or "unknown"]
+            mb["calls"] += 1
+            mb["context"] += context
+            mb["output"] += out
+
+            sess["calls"] += 1
+            sess["context"] += context
+            sess["output"] += out
+
+            st.contexts.append(context)
+
+
+def human(n: float) -> str:
+    for unit, size in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
+        if abs(n) >= size:
+            return f"{n / size:.1f}{unit}"
+    return f"{n:.0f}"
+
+
+def report(st: Stats, days_back: int, worst: int) -> None:
+    if not st.contexts:
+        print(f"No assistant calls in the last {days_back} days under {PROJECTS}")
+        return
+
+    total_ctx = sum(st.contexts)
+    total_out = sum(c["output"] for c in st.days.values())
+    ctx = sorted(st.contexts)
+    p90 = ctx[min(int(len(ctx) * 0.9), len(ctx) - 1)]
+
+    print(
+        f"last {days_back}d — {len(ctx)} calls across {st.files} transcripts\n"
+        f"context re-sent {human(total_ctx)} tok   output {human(total_out)} tok"
+    )
+    print(
+        f"context/call:  median {human(statistics.median(ctx))}"
+        f"   p90 {human(p90)}   max {human(ctx[-1])}\n"
+    )
+
+    print(f"{'day':<12}{'calls':>7}{'context':>10}{'output':>9}"
+          f"{'avg ctx':>9}{'subagent':>10}")
+    for day in sorted(st.days):
+        c = st.days[day]
+        print(
+            f"{day:<12}{c['calls']:>7}{human(c['context']):>10}"
+            f"{human(c['output']):>9}{human(c['context'] / c['calls']):>9}"
+            f"{c['subagent']:>10}"
+        )
+
+    print(f"\n{'model':<34}{'calls':>7}{'context':>10}{'avg ctx':>9}{'share':>8}")
+    for name, m in sorted(st.models.items(), key=lambda kv: -kv[1]["context"]):
+        share = 100 * m["context"] / total_ctx
+        print(
+            f"{name[:33]:<34}{m['calls']:>7}{human(m['context']):>10}"
+            f"{human(m['context'] / m['calls']):>9}{share:>7.1f}%"
+        )
+
+    real = [
+        (sid, s)
+        for sid, s in st.sessions.items()
+        if not s["subagent"] and s["calls"]
+    ]
+    real.sort(key=lambda kv: -kv[1]["context"])
+    if real:
+        print(f"\nworst sessions by context re-sent (top {worst})")
+        print(f"  {'session':<10}{'calls':>7}{'context':>10}"
+              f"{'avg ctx':>9}{'sleep-polls':>13}")
+        for sid, s in real[:worst]:
+            print(
+                f"  {sid:<10}{s['calls']:>7}{human(s['context']):>10}"
+                f"{human(s['context'] / s['calls']):>9}{s['sleep_polls']:>13}"
+            )
+
+    limits(st, header=True)
+
+    big = [c for c in ctx if c > 200_000]
+    if big:
+        pct = 100 * len(big) / len(ctx)
+        print(
+            f"\nnote: {len(big)} calls ({pct:.0f}%) re-sent over 200k tokens of "
+            f"context.\n      Past that point a session is not smarter, only "
+            f"more expensive per turn."
+        )
+
+
+def limits(st: Stats, header: bool = False) -> None:
+    if not st.rejections:
+        if header:
+            print("\nno rate-limit rejections recorded in this window")
+        else:
+            print("no rate-limit rejections recorded in this window")
+        return
+    counts = collections.Counter(kind for _ts, kind in st.rejections)
+    print(f"\nrate-limit rejections: {len(st.rejections)}")
+    for kind, n in counts.most_common():
+        print(f"  {kind:<16}{n:>4}")
+    print("  most recent:")
+    for ts, kind in sorted(st.rejections)[-3:]:
+        stamp = dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+        print(f"    {stamp}  {kind}")
+
+
+def as_json(st: Stats, days_back: int) -> dict:
+    return {
+        "window_days": days_back,
+        "transcripts": st.files,
+        "calls": len(st.contexts),
+        "context_tokens": sum(st.contexts),
+        "output_tokens": sum(c["output"] for c in st.days.values()),
+        "days": {
+            day: dict(c) for day, c in sorted(st.days.items())
+        },
+        "models": {
+            name: dict(m) for name, m in st.models.items()
+        },
+        "sessions": {
+            sid: dict(s) for sid, s in st.sessions.items() if s["calls"]
+        },
+        "rejections": [
+            {
+                "timestamp": dt.datetime.fromtimestamp(ts).isoformat(),
+                "type": kind,
+            }
+            for ts, kind in sorted(st.rejections)
+        ],
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="claude-usage",
+        description="Token spend from local Claude Code transcripts.",
+    )
+    ap.add_argument(
+        "days", nargs="?", type=int, default=7,
+        help="how many days back to look (default: 7)",
+    )
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument(
+        "--limits", action="store_true",
+        help="only report observed rate-limit rejections",
+    )
+    ap.add_argument(
+        "--sessions", type=int, default=8, metavar="N",
+        help="how many worst sessions to list (default: 8)",
+    )
+    ap.add_argument(
+        "--dir", default=PROJECTS,
+        help=f"transcript root (default: {PROJECTS})",
+    )
+    args = ap.parse_args()
+
+    if not os.path.isdir(args.dir):
+        print(
+            f"No transcript directory at {args.dir}\n"
+            f"Set CLAUDE_PROJECTS_DIR or pass --dir if yours lives elsewhere.",
+            file=sys.stderr,
+        )
+        return 1
+
+    cutoff = (
+        dt.datetime.now() - dt.timedelta(days=args.days)
+    ).timestamp()
+    st = scan(args.dir, cutoff)
+
+    if args.json:
+        json.dump(as_json(st, args.days), sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    elif args.limits:
+        limits(st)
+    else:
+        report(st, args.days, args.sessions)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
