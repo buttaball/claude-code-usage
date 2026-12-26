@@ -67,7 +67,7 @@ Two patterns fall straight out of the report:
 ## Install
 
 ```sh
-git clone https://github.com/jackdavisonpowell-eng/claude-code-usage
+git clone https://github.com/buttaball/claude-code-usage
 cd claude-code-usage
 install -m755 claude-usage ~/.local/bin/     # or anywhere on your PATH
 ```
